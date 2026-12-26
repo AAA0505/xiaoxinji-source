@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 
   # 小心机
 
@@ -9,3 +10,7 @@
 
   Run `npm run dev` to start the development server.
   
+=======
+# xiaoxinji-source
+本项目开放二传、二改，严禁用于任何商业用途。二次转发、修改再发布时，请保留原作者署名。
+>>>>>>> ebeffc88a85a8e6da0d8e2c50066e896c92114d9
