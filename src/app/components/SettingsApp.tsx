@@ -12,6 +12,7 @@ import { loadMiniMaxConfig, saveMiniMaxConfig, testMiniMaxTTS, resetRouteCache, 
 import { loadRingtoneSettings, saveRingtoneSettings, MESSAGE_SOUNDS, VOICE_CALL_RINGTONES, VIDEO_CALL_RINGTONES, OUTGOING_CALL_TONES, previewSound, stopCurrentSound, type RingtoneSettings, type SoundCategory, loadCustomRingtones, uploadCustomRingtone, deleteCustomRingtone, type CustomRingtone, CUSTOM_RINGTONE_MAX_SIZE, CUSTOM_RINGTONE_ACCEPT, formatFileSize, playCustomRingtone, isInChatSoundEnabled, setInChatSoundEnabled } from "./ringtones";
 import { isNotificationSupported, getNotificationPermission, requestNotificationPermission, isSystemNotifEnabled, setSystemNotifEnabled, sendTestNotification, sendDelayedBackgroundTest } from "./systemNotification";
 import { performBackupExport } from "./exportBackup";
+import { loadMcpConfig, saveMcpConfig, mcpListTools, resetMcpSession, type McpConfig } from './mcpClient';
 
 // Types
 interface AppConfig {
@@ -456,7 +457,7 @@ export const SettingsApp: React.FC<{
     onUpdateWallpaper?: (url: string | null) => void;
     backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }> = ({ onBack, isFullScreen, onToggleFullScreen, onUpdateCustomCss, wallpaper, onUpdateWallpaper, backHandlerRef }) => {
-  const [view, setView] = useState<'main' | 'presets' | 'preset_edit' | 'ui' | 'theme_edit' | 'novelai' | 'minimax' | 'ringtones'>('main');
+  const [view, setView] = useState<'main' | 'presets' | 'preset_edit' | 'ui' | 'theme_edit' | 'novelai' | 'minimax' | 'ringtones' | 'mcp'>('main');
 
   // --- Swipe-back handler registration ---
   const settingsNavRef = useRef({ view: 'main' as string });
@@ -2871,6 +2872,118 @@ export const SettingsApp: React.FC<{
   );
 
   // --- MiniMax TTS Settings View ---
+  // --- 远程 MCP 工具 ---
+  const [mcpCfg, setMcpCfg] = useState<McpConfig>(() => loadMcpConfig());
+  const [mcpTestStatus, setMcpTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
+  const [mcpTestResult, setMcpTestResult] = useState('');
+
+  const handleTestMcp = async () => {
+    if (!mcpCfg.url.trim()) {
+      setMcpTestStatus('error');
+      setMcpTestResult('请先填写 MCP 地址');
+      return;
+    }
+    setMcpTestStatus('testing');
+    setMcpTestResult('');
+    try {
+      resetMcpSession();
+      const tools = await mcpListTools(mcpCfg.url, mcpCfg.headers, true);
+      setMcpTestStatus('success');
+      setMcpTestResult(`连接成功，共 ${tools.length} 个工具：` + tools.map(t => t.name).join('、'));
+    } catch (e: any) {
+      setMcpTestStatus('error');
+      setMcpTestResult(e?.message || String(e));
+    }
+  };
+
+  const renderMcpSettings = () => (
+    <div className="flex flex-col h-full bg-[#f5f5f5]">
+        <div className="h-14 px-4 flex items-center justify-between sticky top-0 z-10 bg-white/70 backdrop-blur-xl" style={{ borderBottom: "1px solid rgba(0,0,0,0.06)" }}>
+            <button onClick={() => setView('main')} className="p-2 -ml-2 rounded-full hover:bg-black/5 text-[#1a1a1a] flex items-center gap-1">
+                <ChevronLeft size={24} />
+                <span className="text-[17px]">设置</span>
+            </button>
+            <button
+                onClick={() => { saveMcpConfig(mcpCfg); resetMcpSession(); alert('已保存'); }}
+                className="px-4 py-1.5 bg-[#1a1a1a] text-white rounded-full text-[13px] active:scale-95 transition-transform"
+                style={{ fontWeight: 600 }}
+            >
+                保存
+            </button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            <div className="bg-white rounded-2xl p-4" style={{ border: "1px solid rgba(0,0,0,0.05)" }}>
+                <div className="flex items-center justify-between">
+                    <div className="pr-2">
+                        <div className="text-[15px] text-[#1a1a1a]" style={{ fontWeight: 500 }}>启用远程 MCP</div>
+                        <div className="text-[11px] text-[#999] mt-0.5">开启后，角色在聊天中可调用 MCP 服务器提供的工具（需要模型支持工具调用）</div>
+                    </div>
+                    <button
+                        onClick={() => {
+                            const updated = { ...mcpCfg, enabled: !mcpCfg.enabled };
+                            setMcpCfg(updated);
+                            saveMcpConfig(updated);
+                        }}
+                        className={cn(
+                            "w-[44px] h-[26px] rounded-full transition-all relative shrink-0",
+                            mcpCfg.enabled ? "bg-[#1a1a1a]" : "bg-gray-300"
+                        )}
+                    >
+                        <div className={cn(
+                            "w-[22px] h-[22px] bg-white rounded-full shadow-sm absolute top-[2px] transition-all",
+                            mcpCfg.enabled ? "left-[20px]" : "left-[2px]"
+                        )} />
+                    </button>
+                </div>
+            </div>
+
+            <div className="bg-white rounded-2xl p-4 space-y-3" style={{ border: "1px solid rgba(0,0,0,0.05)" }}>
+                <div className="text-[11px] text-[#999] uppercase tracking-wider" style={{ fontWeight: 500 }}>MCP 服务器</div>
+                <div>
+                    <label className="text-[13px] text-[#666] mb-1 block">远程 MCP 地址</label>
+                    <input
+                        type="text"
+                        value={mcpCfg.url}
+                        onChange={e => setMcpCfg({ ...mcpCfg, url: e.target.value })}
+                        placeholder="https://fish-ncm.xxx.workers.dev/mcp"
+                        className="w-full px-3 py-2 border rounded-xl text-[13px] bg-[#fafafa] focus:outline-none focus:ring-1 focus:ring-[#1a1a1a]"
+                    />
+                </div>
+                <div>
+                    <label className="text-[13px] text-[#666] mb-1 block">额外请求头（可选，每行一个 Name: Value）</label>
+                    <textarea
+                        value={mcpCfg.headers || ''}
+                        onChange={e => setMcpCfg({ ...mcpCfg, headers: e.target.value })}
+                        placeholder="Authorization: Bearer xxxxx"
+                        rows={2}
+                        className="w-full px-3 py-2 border rounded-xl text-[13px] bg-[#fafafa] focus:outline-none focus:ring-1 focus:ring-[#1a1a1a]"
+                    />
+                </div>
+                <p className="text-[11px] text-[#bbb] leading-relaxed">把 fish-ncm 部署完成后页面给出的 MCP 链接原样粘贴到上面（如带 ?token= 也别删）。</p>
+            </div>
+
+            <div className="bg-white rounded-2xl p-4 space-y-3" style={{ border: "1px solid rgba(0,0,0,0.05)" }}>
+                <button
+                    onClick={handleTestMcp}
+                    disabled={mcpTestStatus === 'testing'}
+                    className="w-full py-2.5 rounded-xl text-[14px] bg-[#1a1a1a] text-white active:scale-[0.98] transition-transform disabled:opacity-50"
+                >
+                    {mcpTestStatus === 'testing' ? '连接中…' : '测试连接 / 拉取工具列表'}
+                </button>
+                {mcpTestResult && (
+                    <div className={cn(
+                        "text-[12px] leading-relaxed p-3 rounded-xl break-all",
+                        mcpTestStatus === 'success' ? "bg-green-50 text-green-700" : "bg-red-50 text-red-600"
+                    )}>
+                        {mcpTestResult}
+                    </div>
+                )}
+                <p className="text-[11px] text-[#bbb] leading-relaxed">若提示 CORS / 无法连接：浏览器直连被跨域拦住了，需要给 MCP 服务加 CORS 头或走反代。</p>
+            </div>
+        </div>
+    </div>
+  );
+
   const renderMiniMaxSettings = () => (
     <div className="flex flex-col h-full bg-[#f5f5f5]">
         <div className="h-14 px-4 flex items-center justify-between sticky top-0 z-10 bg-white/70 backdrop-blur-xl" style={{ borderBottom: "1px solid rgba(0,0,0,0.06)" }}>
@@ -4220,6 +4333,7 @@ export const SettingsApp: React.FC<{
   if (view === 'novelai') return renderNovelAISettings();
   if (view === 'minimax') return renderMiniMaxSettings();
   if (view === 'ringtones') return renderRingtoneSettings();
+  if (view === 'mcp') return renderMcpSettings();
 
   return (
     <div className="w-full h-full bg-[#f5f5f5] flex flex-col relative">
@@ -4289,6 +4403,23 @@ export const SettingsApp: React.FC<{
                     </div>
                  </div>
                  <ChevronRight size={20} className="text-[#ccc] group-hover:text-[#999]" />
+            </div>
+
+            {/* Remote MCP Entry */}
+            <div onClick={() => setView('mcp')} className="bg-white rounded-2xl p-4 flex items-center justify-between cursor-pointer active:bg-gray-50 transition-colors group mb-3" style={{ border: "1px solid rgba(0,0,0,0.05)" }}>
+                 <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-full bg-[#1a1a1a] text-white flex items-center justify-center">
+                        <LinkIcon size={16} />
+                    </div>
+                    <div>
+                        <div className="text-[15px] text-[#1a1a1a]" style={{ fontWeight: 500 }}>远程 MCP</div>
+                        <div className="text-[11px] text-[#999]">{mcpCfg.enabled && mcpCfg.url ? `已启用 · ${mcpCfg.url.replace(/^https?:\/\//, '').slice(0, 36)}` : "未启用"}</div>
+                    </div>
+                 </div>
+                 <div className="flex items-center gap-2">
+                    {mcpCfg.enabled && mcpCfg.url && <div className="w-2 h-2 rounded-full bg-[#1a1a1a]" />}
+                    <ChevronRight size={20} className="text-[#ccc] group-hover:text-[#999]" />
+                 </div>
             </div>
 
             {/* NovelAI Entry */}

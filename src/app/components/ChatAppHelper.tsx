@@ -5,6 +5,7 @@ import type { RegexScript } from './types';
 import { buildRegionTimeContext, type Region } from './holidays';
 import { normalizeStickersInText } from './InteractiveStickers';
 import { isNovelAIEnabled } from './novelaiService';
+import { loadMcpConfig, mcpListTools, mcpCallTool, mcpToolsToOpenAI } from './mcpClient';
 
 // ============================================================
 // DEMO MODE: Mock responses when no API config is available
@@ -876,12 +877,39 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
         const nBase = normalizeBaseUrl(config.baseUrl);
         const chatUrl = nBase.endsWith('/v1') ? `${nBase}/chat/completions` : `${nBase}/v1/chat/completions`;
 
-        const requestBody = JSON.stringify({
-            model: config.model,
-            messages: apiMessages,
-            temperature: finalTemperature,
-            max_tokens: 16384
-        });
+        // --- 远程 MCP 工具注入 ---
+        // 设置里启用了远程 MCP 时，把工具列表以 OpenAI function calling 格式随请求发出
+        let mcpCfg = { enabled: false, url: '', headers: '' } as { enabled: boolean; url: string; headers?: string };
+        let mcpOpenAITools: any[] = [];
+        let mcpNameMap: Map<string, string> = new Map();
+        try {
+            mcpCfg = loadMcpConfig();
+            if (mcpCfg.enabled && mcpCfg.url) {
+                const mcpTools = await mcpListTools(mcpCfg.url, mcpCfg.headers);
+                const converted = mcpToolsToOpenAI(mcpTools);
+                mcpOpenAITools = converted.tools;
+                mcpNameMap = converted.nameMap;
+                console.info(`[MCP] 已加载 ${mcpOpenAITools.length} 个远程工具`);
+            }
+        } catch (e) {
+            console.warn("[MCP] 获取工具列表失败，本次按无工具模式继续:", e);
+        }
+
+        const buildBody = (msgs: any[], withTools: boolean) => {
+            const b: any = {
+                model: config.model,
+                messages: msgs,
+                temperature: finalTemperature,
+                max_tokens: 16384
+            };
+            if (withTools && mcpOpenAITools.length > 0) {
+                b.tools = mcpOpenAITools;
+                b.tool_choice = 'auto';
+            }
+            return JSON.stringify(b);
+        };
+
+        const requestBody = buildBody(apiMessages, true);
         const requestHeaders = {
             "Content-Type": "application/json",
             "Authorization": `Bearer ${config.apiKey}`
@@ -933,12 +961,80 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
             return;
         }
 
+        // 部分模型/中转不支持 tools 参数（400/422）：失败时退回普通模式重试一次
+        if (!response.ok && (response.status === 400 || response.status === 422) && mcpOpenAITools.length > 0) {
+            const errText = await response.text().catch(() => '');
+            if (/tool|function/i.test(errText)) {
+                console.warn("[MCP] 当前模型可能不支持 tool calling，退回无工具模式:", errText.slice(0, 200));
+                mcpOpenAITools = [];
+                await waitForRateSlot();
+                response = await apiFetch(resolvedUrl, {
+                    method: "POST",
+                    headers: requestHeaders,
+                    body: buildBody(apiMessages, false)
+                }, 60000);
+            } else {
+                throw new Error(errText || `API Error: ${response.status}`);
+            }
+        }
+
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
             throw new Error(errData.error?.message || `API Error: ${response.status}`);
         }
 
         let data = await response.json();
+
+        // --- MCP 工具调用循环 ---
+        // 模型返回 tool_calls 时，逐个调用远程 MCP 工具，把结果回传后再请求，直到模型给出最终文本
+        if (mcpOpenAITools.length > 0) {
+            const loopMessages: any[] = [...apiMessages];
+            for (let iter = 0; iter < 6; iter++) {
+                const msg = data?.choices?.[0]?.message;
+                const toolCalls = msg?.tool_calls;
+                if (!toolCalls || toolCalls.length === 0) break;
+                loopMessages.push(msg);
+                for (const tc of toolCalls) {
+                    const fnName = tc?.function?.name || '';
+                    const originalName = mcpNameMap.get(fnName) || fnName;
+                    let args: any = {};
+                    try {
+                        args = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+                    } catch {
+                        args = {};
+                    }
+                    let toolResult = '';
+                    try {
+                        console.info(`[MCP] 调用工具 ${originalName}`, args);
+                        toolResult = await mcpCallTool(mcpCfg.url, originalName, args, mcpCfg.headers);
+                    } catch (e: any) {
+                        toolResult = `工具调用失败: ${e?.message || String(e)}`;
+                        console.warn("[MCP] 工具调用失败:", originalName, e);
+                    }
+                    loopMessages.push({
+                        role: 'tool',
+                        tool_call_id: tc?.id || fnName,
+                        content: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult)
+                    });
+                }
+                try {
+                    const loopResp = await apiFetch(resolvedUrl, {
+                        method: "POST",
+                        headers: requestHeaders,
+                        body: buildBody(loopMessages, true)
+                    }, 60000);
+                    if (!loopResp.ok) {
+                        console.warn("[MCP] 工具结果回传后请求失败:", loopResp.status);
+                        break;
+                    }
+                    data = await loopResp.json();
+                } catch (e) {
+                    console.warn("[MCP] 工具结果回传请求异常:", e);
+                    break;
+                }
+            }
+        }
+
         let reply = extractReply(data);
 
         // ── Retry once on empty response (completion_tokens: 0) ──
