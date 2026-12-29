@@ -5,11 +5,15 @@
  *   - initialize → notifications/initialized → tools/list → tools/call
  *   - 兼容 application/json 与 text/event-stream 两种响应
  *   - 自动记住 mcp-session-id 并在后续请求中带上
+ *   - 支持配置多个 MCP 服务器（每个服务器有独立的 id/name/enabled/url/headers）
  *
- * 配置保存在 localStorage 的 `mcp_config` 键下。
+ * 配置保存在 localStorage 的 `mcp_servers` 键下（数组）。
+ * 旧版本的单服务器配置 `mcp_config` 会自动迁移。
  */
 
-export interface McpConfig {
+export interface McpServer {
+    id: string;
+    name: string;
     enabled: boolean;
     url: string;
     /** 额外的请求头，每行一个，格式 Name: Value（部分服务需要 Authorization） */
@@ -22,29 +26,58 @@ export interface McpTool {
     inputSchema?: any;
 }
 
-const CONFIG_KEY = 'mcp_config';
+const SERVERS_KEY = 'mcp_servers';
+const LEGACY_CONFIG_KEY = 'mcp_config';
 const TOOLS_TTL = 60_000; // 工具列表缓存 1 分钟
 
-export function loadMcpConfig(): McpConfig {
+export function newMcpServerId(): string {
+    return 'mcp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+}
+
+export function loadMcpServers(): McpServer[] {
     try {
-        const raw = localStorage.getItem(CONFIG_KEY);
-        if (!raw) return { enabled: false, url: '' };
-        const parsed = JSON.parse(raw);
-        return {
-            enabled: !!parsed?.enabled,
-            url: typeof parsed?.url === 'string' ? parsed.url : '',
-            headers: typeof parsed?.headers === 'string' ? parsed.headers : '',
-        };
+        const raw = localStorage.getItem(SERVERS_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                return parsed
+                    .filter((s: any) => s && typeof s === 'object')
+                    .map((s: any) => ({
+                        id: typeof s.id === 'string' && s.id ? s.id : newMcpServerId(),
+                        name: typeof s.name === 'string' && s.name ? s.name : 'MCP 服务器',
+                        enabled: !!s.enabled,
+                        url: typeof s.url === 'string' ? s.url : '',
+                        headers: typeof s.headers === 'string' ? s.headers : '',
+                    }));
+            }
+        }
+        // 迁移旧版单服务器配置 mcp_config
+        const legacyRaw = localStorage.getItem(LEGACY_CONFIG_KEY);
+        if (legacyRaw) {
+            const legacy = JSON.parse(legacyRaw);
+            if (legacy && typeof legacy.url === 'string' && legacy.url) {
+                const migrated: McpServer[] = [{
+                    id: newMcpServerId(),
+                    name: 'MCP 服务器',
+                    enabled: !!legacy.enabled,
+                    url: legacy.url,
+                    headers: typeof legacy.headers === 'string' ? legacy.headers : '',
+                }];
+                try { localStorage.setItem(SERVERS_KEY, JSON.stringify(migrated)); } catch { /* ignore */ }
+                return migrated;
+            }
+        }
+        return [];
     } catch {
-        return { enabled: false, url: '' };
+        return [];
     }
 }
 
-export function saveMcpConfig(cfg: McpConfig): void {
+export function saveMcpServers(list: McpServer[]): void {
     try {
-        localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
+        localStorage.setItem(SERVERS_KEY, JSON.stringify(list));
     } catch (e) {
-        console.warn('[mcp] saveMcpConfig failed', e);
+        console.warn('[mcp] saveMcpServers failed', e);
     }
 }
 

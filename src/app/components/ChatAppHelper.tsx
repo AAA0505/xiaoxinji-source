@@ -5,7 +5,7 @@ import type { RegexScript } from './types';
 import { buildRegionTimeContext, type Region } from './holidays';
 import { normalizeStickersInText } from './InteractiveStickers';
 import { isNovelAIEnabled } from './novelaiService';
-import { loadMcpConfig, mcpListTools, mcpCallTool, mcpToolsToOpenAI } from './mcpClient';
+import { loadMcpServers, mcpListTools, mcpCallTool } from './mcpClient';
 
 // ============================================================
 // DEMO MODE: Mock responses when no API config is available
@@ -877,20 +877,43 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
         const nBase = normalizeBaseUrl(config.baseUrl);
         const chatUrl = nBase.endsWith('/v1') ? `${nBase}/chat/completions` : `${nBase}/v1/chat/completions`;
 
-        // --- 远程 MCP 工具注入 ---
-        // 设置里启用了远程 MCP 时，把工具列表以 OpenAI function calling 格式随请求发出
-        let mcpCfg = { enabled: false, url: '', headers: '' } as { enabled: boolean; url: string; headers?: string };
+        // --- 远程 MCP 工具注入（支持多个 MCP 服务器）---
+        // 设置里启用了远程 MCP 服务器时，把它们各自的工具列表以 OpenAI function calling 格式随请求发出
         let mcpOpenAITools: any[] = [];
-        let mcpNameMap: Map<string, string> = new Map();
+        const mcpRoutes: Map<string, { url: string; headers?: string; toolName: string }> = new Map();
         try {
-            mcpCfg = loadMcpConfig();
-            if (mcpCfg.enabled && mcpCfg.url) {
-                const mcpTools = await mcpListTools(mcpCfg.url, mcpCfg.headers);
-                const converted = mcpToolsToOpenAI(mcpTools);
-                mcpOpenAITools = converted.tools;
-                mcpNameMap = converted.nameMap;
-                console.info(`[MCP] 已加载 ${mcpOpenAITools.length} 个远程工具`);
+            const mcpServers = loadMcpServers().filter(s => s.enabled && s.url && s.url.trim());
+            for (const srv of mcpServers) {
+                try {
+                    const mcpTools = await mcpListTools(srv.url, srv.headers);
+                    const slug = (srv.name || 'mcp').replace(/[^a-zA-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'mcp';
+                    for (const t of mcpTools) {
+                        if (!t || !t.name) continue;
+                        let fnName = t.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+                        if (mcpRoutes.has(fnName)) {
+                            // 不同服务器出现重名工具时，加上服务器名前缀
+                            const base = `${slug}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 56);
+                            fnName = base;
+                            let n = 1;
+                            while (mcpRoutes.has(fnName)) fnName = `${base}_${n++}`.slice(0, 60);
+                        }
+                        mcpRoutes.set(fnName, { url: srv.url, headers: srv.headers, toolName: t.name });
+                        const schema = t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} };
+                        mcpOpenAITools.push({
+                            type: 'function',
+                            function: {
+                                name: fnName,
+                                description: (t.description || '').slice(0, 1024),
+                                parameters: schema,
+                            },
+                        });
+                    }
+                    console.info(`[MCP] ${srv.name || srv.url}：加载 ${mcpTools.length} 个工具`);
+                } catch (e) {
+                    console.warn(`[MCP] 获取 "${srv.name || srv.url}" 工具列表失败，已跳过该服务器:`, e);
+                }
             }
+            if (mcpOpenAITools.length > 0) console.info(`[MCP] 共加载 ${mcpOpenAITools.length} 个远程工具`);
         } catch (e) {
             console.warn("[MCP] 获取工具列表失败，本次按无工具模式继续:", e);
         }
@@ -996,7 +1019,8 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
                 loopMessages.push(msg);
                 for (const tc of toolCalls) {
                     const fnName = tc?.function?.name || '';
-                    const originalName = mcpNameMap.get(fnName) || fnName;
+                    const route = mcpRoutes.get(fnName);
+                    const originalName = route ? route.toolName : fnName;
                     let args: any = {};
                     try {
                         args = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
@@ -1005,8 +1029,9 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
                     }
                     let toolResult = '';
                     try {
+                        if (!route) throw new Error(`未知的工具: ${fnName}`);
                         console.info(`[MCP] 调用工具 ${originalName}`, args);
-                        toolResult = await mcpCallTool(mcpCfg.url, originalName, args, mcpCfg.headers);
+                        toolResult = await mcpCallTool(route.url, originalName, args, route.headers);
                     } catch (e: any) {
                         toolResult = `工具调用失败: ${e?.message || String(e)}`;
                         console.warn("[MCP] 工具调用失败:", originalName, e);
