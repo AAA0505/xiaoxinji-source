@@ -5,7 +5,7 @@ import type { RegexScript } from './types';
 import { buildRegionTimeContext, type Region } from './holidays';
 import { normalizeStickersInText } from './InteractiveStickers';
 import { isNovelAIEnabled } from './novelaiService';
-import { loadMcpServers, mcpListTools, mcpCallTool } from './mcpClient';
+import { loadMcpServers, mcpListTools, mcpCallToolRich } from './mcpClient';
 
 // ============================================================
 // DEMO MODE: Mock responses when no API config is available
@@ -1017,6 +1017,7 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
                 const toolCalls = msg?.tool_calls;
                 if (!toolCalls || toolCalls.length === 0) break;
                 loopMessages.push(msg);
+                const pendingImages: string[] = [];
                 for (const tc of toolCalls) {
                     const fnName = tc?.function?.name || '';
                     const route = mcpRoutes.get(fnName);
@@ -1031,7 +1032,13 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
                     try {
                         if (!route) throw new Error(`未知的工具: ${fnName}`);
                         console.info(`[MCP] 调用工具 ${originalName}`, args);
-                        toolResult = await mcpCallTool(route.url, originalName, args, route.headers);
+                        const rich = await mcpCallToolRich(route.url, originalName, args, route.headers);
+                        toolResult = rich.text;
+                        if (rich.images && rich.images.length > 0) {
+                            for (const img of rich.images) {
+                                if (img && pendingImages.length < 3 && !pendingImages.includes(img)) pendingImages.push(img);
+                            }
+                        }
                     } catch (e: any) {
                         toolResult = `工具调用失败: ${e?.message || String(e)}`;
                         console.warn("[MCP] 工具调用失败:", originalName, e);
@@ -1042,12 +1049,37 @@ Your FULL persona description: ${processedDesc.substring(0, 600)}${processedDesc
                         content: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult)
                     });
                 }
+                // 如果 MCP 工具返回了截图/图片，把图片作为用户消息附上，让支持视觉的模型能真正“看到”画面
+                const withImages = pendingImages.length > 0;
+                if (withImages) {
+                    loopMessages.push({
+                        role: 'user',
+                        content: [
+                            { type: 'text', text: '（以上工具返回了画面截图/图片，请查看图片内容后再作回应；如果看不到图片，就依据工具返回的文字回答。）' },
+                            ...pendingImages.map(url => ({ type: 'image_url', image_url: { url } }))
+                        ]
+                    });
+                }
                 try {
-                    const loopResp = await apiFetch(resolvedUrl, {
+                    let loopResp = await apiFetch(resolvedUrl, {
                         method: "POST",
                         headers: requestHeaders,
                         body: buildBody(loopMessages, true)
                     }, 60000);
+                    if (!loopResp.ok && withImages) {
+                        // 模型不支持看图或图片无法获取：去掉图片消息再试一次
+                        console.warn("[MCP] 带图请求失败", loopResp.status, "，改用纯文本重试");
+                        const textOnly = loopMessages.filter(m => !(Array.isArray(m.content) && m.role === 'user' && JSON.stringify(m.content).includes('画面截图/图片')));
+                        textOnly.push({
+                            role: 'user',
+                            content: '（图片无法展示给模型，请依据以上工具返回的文字回答；若文字里没有画面内容，就如实告诉对方你看不到画面，请TA描述一下。）'
+                        });
+                        loopResp = await apiFetch(resolvedUrl, {
+                            method: "POST",
+                            headers: requestHeaders,
+                            body: buildBody(textOnly, true)
+                        }, 60000);
+                    }
                     if (!loopResp.ok) {
                         console.warn("[MCP] 工具结果回传后请求失败:", loopResp.status);
                         break;

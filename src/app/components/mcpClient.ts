@@ -333,8 +333,15 @@ export async function mcpListTools(urlRaw: string, extraHeadersRaw?: string, for
     return tools;
 }
 
-/** 调用远程 MCP 的一个工具，返回文本结果 */
-export async function mcpCallTool(urlRaw: string, toolName: string, args: any, extraHeadersRaw?: string): Promise<string> {
+export interface McpCallResult {
+    /** 工具返回的文本（含 OCR / 字幕 / 状态等） */
+    text: string;
+    /** 工具返回的图片地址（http(s) URL 或 data:image/...;base64） */
+    images: string[];
+}
+
+/** 调用远程 MCP 的一个工具，返回文本 + 图片 */
+export async function mcpCallToolRich(urlRaw: string, toolName: string, args: any, extraHeadersRaw?: string): Promise<McpCallResult> {
     const url = normalizeMcpUrl(urlRaw);
     if (!url) throw new Error('未配置 MCP 地址');
     const extraHeaders = parseExtraHeaders(extraHeadersRaw);
@@ -350,27 +357,65 @@ export async function mcpCallTool(urlRaw: string, toolName: string, args: any, e
         session = await ensureInitialized(url, extraHeaders);
         result = await rpcRequest(url, 'tools/call', { name: toolName, arguments: args || {} }, extraHeaders, { session, timeoutMs: 60000 });
     }
+    const { text, images } = extractContent(result?.content);
     if (result?.isError) {
-        const txt = extractContentText(result.content);
-        throw new Error(txt || 'MCP 工具返回错误');
+        throw new Error(text || 'MCP 工具返回错误');
     }
-    const text = extractContentText(result?.content);
-    if (text) return text;
-    if (result?.structuredContent !== undefined) return JSON.stringify(result.structuredContent);
-    return JSON.stringify(result ?? null);
+    let finalText = text;
+    if (!finalText && result?.structuredContent !== undefined) {
+        const sc = JSON.stringify(result.structuredContent);
+        finalText = sc || '';
+    }
+    if (!finalText) finalText = JSON.stringify(result ?? null);
+    // 有些服务（如映屿的截图）把图片地址放在文本/结构化结果里而不是 image 类型 content 中
+    const discovered = extractImageUrls(finalText + '\n' + (result?.structuredContent !== undefined ? JSON.stringify(result.structuredContent) : ''));
+    for (const u of discovered) if (!images.includes(u)) images.push(u);
+    return { text: finalText, images };
 }
 
-function extractContentText(content: any): string {
-    if (!Array.isArray(content)) return '';
-    return content
-        .map((c: any) => {
-            if (!c) return '';
-            if (typeof c.text === 'string') return c.text;
-            if (c.type === 'resource' && typeof c.resource?.text === 'string') return c.resource.text;
-            return JSON.stringify(c);
-        })
-        .filter(Boolean)
-        .join('\n');
+/** 调用远程 MCP 的一个工具，只返回文本结果 */
+export async function mcpCallTool(urlRaw: string, toolName: string, args: any, extraHeadersRaw?: string): Promise<string> {
+    const r = await mcpCallToolRich(urlRaw, toolName, args, extraHeadersRaw);
+    return r.text;
+}
+
+function extractContent(content: any): { text: string; images: string[] } {
+    if (!Array.isArray(content)) return { text: '', images: [] };
+    const texts: string[] = [];
+    const images: string[] = [];
+    for (const c of content) {
+        if (!c) continue;
+        if (c.type === 'image') {
+            if (typeof c.data === 'string' && c.data && typeof c.mimeType === 'string' && c.mimeType) {
+                images.push(`data:${c.mimeType};base64,${c.data}`);
+            } else if (typeof c.url === 'string' && c.url) {
+                images.push(c.url);
+            } else if (c.resource?.blob && c.resource?.mimeType) {
+                images.push(`data:${c.resource.mimeType};base64,${c.resource.blob}`);
+            }
+            continue;
+        }
+        if (typeof c.text === 'string') { texts.push(c.text); continue; }
+        if (c.type === 'resource' && typeof c.resource?.text === 'string') { texts.push(c.resource.text); continue; }
+        try {
+            const j = JSON.stringify(c);
+            if (j && j.length < 2000) texts.push(j);
+        } catch { /* ignore */ }
+    }
+    return { text: texts.filter(Boolean).join('\n'), images };
+}
+
+/** 从文本/JSON 里找出图片 URL（http(s) 或以 data:image 开头） */
+function extractImageUrls(s: string): string[] {
+    const out: string[] = [];
+    if (!s) return out;
+    const re = /(https?:\/\/[^\s"'<>\\]+?\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>\\]*)?)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(s)) !== null) {
+        const u = m[1].replace(/[.,;]+$/, '');
+        if (!out.includes(u)) out.push(u);
+    }
+    return out;
 }
 
 /**
