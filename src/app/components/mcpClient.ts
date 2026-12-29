@@ -82,15 +82,29 @@ export function saveMcpServers(list: McpServer[]): void {
 }
 
 /** 解析 "Name: Value" 多行文本为请求头对象 */
-function parseExtraHeaders(raw?: string): Record<string, string> {
+function parseExtraHeaders(raw?: string, url?: string): Record<string, string> {
     const out: Record<string, string> = {};
-    if (!raw) return out;
-    for (const line of raw.split(/\r?\n/)) {
-        const idx = line.indexOf(':');
-        if (idx <= 0) continue;
-        const name = line.slice(0, idx).trim();
-        const value = line.slice(idx + 1).trim();
-        if (name) out[name] = value;
+    if (raw) {
+        for (const line of raw.split(/\r?\n/)) {
+            const idx = line.indexOf(':');
+            if (idx <= 0) continue;
+            const name = line.slice(0, idx).trim();
+            const value = line.slice(idx + 1).trim();
+            if (name) out[name] = value;
+        }
+    }
+    // 很多远程 MCP（如 CineIsle 映屿）在 tools/call 时要求 token 放在请求头里，
+    // 而 URL 里通常已经带了 ?token=xxx；这里自动提取并补上 Authorization 头。
+    if (url) {
+        try {
+            const u = new URL(url);
+            const tok = u.searchParams.get('token') || u.searchParams.get('key') || u.searchParams.get('apikey');
+            if (tok) {
+                const hasAuth = Object.keys(out).some(k => k.toLowerCase() === 'authorization');
+                if (!hasAuth) out['Authorization'] = `Bearer ${tok}`;
+                if (!Object.keys(out).some(k => k.toLowerCase() === 'x-cineisle-token')) out['X-CineIsle-Token'] = tok;
+            }
+        } catch { /* ignore */ }
     }
     return out;
 }
@@ -315,7 +329,7 @@ export async function mcpListTools(urlRaw: string, extraHeadersRaw?: string, for
     const cached = _toolsCache.get(url);
     if (!forceRefresh && cached && Date.now() - cached.time < TOOLS_TTL) return cached.tools;
 
-    const extraHeaders = parseExtraHeaders(extraHeadersRaw);
+    const extraHeaders = parseExtraHeaders(extraHeadersRaw, url);
     const session = await ensureInitialized(url, extraHeaders);
     let result: any;
     try {
@@ -344,7 +358,7 @@ export interface McpCallResult {
 export async function mcpCallToolRich(urlRaw: string, toolName: string, args: any, extraHeadersRaw?: string): Promise<McpCallResult> {
     const url = normalizeMcpUrl(urlRaw);
     if (!url) throw new Error('未配置 MCP 地址');
-    const extraHeaders = parseExtraHeaders(extraHeadersRaw);
+    const extraHeaders = parseExtraHeaders(extraHeadersRaw, url);
     let session = await ensureInitialized(url, extraHeaders);
     let result: any;
     try {
